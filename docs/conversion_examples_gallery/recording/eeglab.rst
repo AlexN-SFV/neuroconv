@@ -64,12 +64,19 @@ Epoched datasets
 
 Epoched EEGLAB datasets (``EEG.trials > 1``) are handled automatically by ``run_conversion``: each epoch
 is written as its own ``ElectricalSeries`` (named ``ElectricalSeriesEpoch{index}``) into the **same** NWB
-file, all sharing a single electrodes table. Each series is placed at the epoch's real time in the source
-recording — recovered from ``EEG.urevent`` — so the epochs live on one shared session timeline rather
-than a synthetic one. The per-epoch boundaries and time-locking event types are written to the NWB
-``epochs`` table, and the unique ``EEG.event`` markers are written to the ``"events"`` table at their
-real times. (If the real timing cannot be recovered, epochs fall back to the epoch-relative start
-``EEG.xmin``.)
+file, all sharing a single electrodes table. The per-epoch boundaries and time-locking event types are
+written to the NWB ``epochs`` table. The epochs, their series and the ``"events"`` table share one timeline,
+which the epochs table's ``time_basis`` column names:
+
+* ``"recording"``: each series is placed at the epoch's time in the recording it was cut from, and the
+  unique ``EEG.urevent`` events are written at their times in that recording. The epochs' times come from
+  the ``EEG.event`` -> ``EEG.urevent`` pointers or, for epochs whose pointers a pipeline dropped, from
+  matching each such epoch's events to ``EEG.urevent`` by type and spacing, around the epochs the pointers
+  place, when only one match is possible.
+* ``"laid out"``: the file does not say where its epochs were in the recording (no ``EEG.urevent``, or one
+  the epochs cannot be matched to unambiguously). The epochs are then laid out end to end from 0 s in
+  epoch order, 1 s apart, with each epoch's ``EEG.event`` events inside it; the series description says
+  that these times are not recording times.
 
 .. code-block:: python
 
