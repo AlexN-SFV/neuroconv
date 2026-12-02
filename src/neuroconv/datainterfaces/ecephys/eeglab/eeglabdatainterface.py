@@ -148,9 +148,9 @@ def _coerce_coordinate(values, number_of_channels: int):
 # between them shows they were not recorded back to back.
 _LAID_OUT_EPOCH_GAP_SECONDS = 1.0
 # How far apart, in samples, two latencies of one event may be and still be taken as the same. pop_epoch keeps
-# the distances between an epoch's events exactly, but pop_resample rescales an epoched dataset's EEG.event
-# latencies from the start of their epoch and its EEG.urevent latencies from the start of the recording's
-# segments, so after resampling the two can disagree by a fraction of a sample.
+# the distances between an epoch's events exactly (and pop_resample clears EEG.urevent of epoched data, so it
+# cannot leave the two out of step), but the latencies pass through floating-point arithmetic in every tool that
+# touches them, and writers other than pop_epoch need not put the locking event at exactly 1 - xmin * srate.
 _LATENCY_TOLERANCE_SAMPLES = 1.0
 
 RECORDING_TIME_BASIS = "recording"
