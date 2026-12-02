@@ -144,57 +144,306 @@ def _coerce_coordinate(values, number_of_channels: int):
     return coordinate
 
 
-def _extract_epoch_info(
+# Epochs whose recording times a file does not give are laid out end to end from 0, this far apart, so the gap
+# between them shows they were not recorded back to back.
+_LAID_OUT_EPOCH_GAP_SECONDS = 1.0
+# How far apart, in samples, two latencies of one event may be and still be taken as the same. EEGLAB rounds
+# where an epoch starts to a sample, so an event's latency within its epoch can be off by half a sample.
+_LATENCY_TOLERANCE_SAMPLES = 1.0
+
+RECORDING_TIME_BASIS = "recording"
+LAID_OUT_TIME_BASIS = "laid out"
+
+
+def _as_float_array(values) -> np.ndarray:
+    """
+    Coerce a struct-array field to a float array, with ``NaN`` where an entry is empty or not a number.
+
+    pymatreader gives a field one entry per struct element, as a bare scalar for one element and as a list
+    when some entries are empty (an event added after epoching has no ``urevent``, for instance).
+    """
+    if isinstance(values, (list, tuple)):
+        entries = list(values)
+    else:
+        entries = list(np.atleast_1d(np.asarray(values, dtype=object)).ravel())
+    array = np.full(len(entries), fill_value=np.nan, dtype="float64")
+    for index, entry in enumerate(entries):
+        scalar = np.atleast_1d(entry).ravel()
+        if scalar.size == 0 or isinstance(scalar[0], (str, bytes)):
+            continue
+        try:
+            array[index] = float(scalar[0])
+        except (TypeError, ValueError):
+            pass
+    return array
+
+
+def _as_labels(values, length: int) -> list[str]:
+    """The event types of a struct array as strings, ``""`` where a type is missing."""
+    if values is None:
+        return [""] * length
+    if isinstance(values, (str, bytes)) or np.ndim(values) == 0:
+        entries = [values]
+    else:
+        entries = list(values)
+    labels = []
+    for entry in entries[:length]:
+        scalar = entry if isinstance(entry, (str, bytes)) else np.atleast_1d(entry).ravel()
+        if not isinstance(scalar, (str, bytes)):
+            scalar = scalar[0] if scalar.size else ""
+        if isinstance(scalar, bytes):
+            scalar = scalar.decode(errors="ignore")
+        labels.append(str(scalar).strip())
+    return labels + [""] * (length - len(labels))
+
+
+def _type_key(label: str) -> str:
+    """A type as compared between ``EEG.event`` and ``EEG.urevent``, which may store a numeric type as 1 or 1.0."""
+    try:
+        number = float(label)
+    except ValueError:
+        return label
+    return str(int(number)) if number.is_integer() else label
+
+
+def _read_epoch_events(eeg_struct: dict, number_of_points: int) -> "dict | None":
+    """
+    Read ``EEG.event`` of an epoched dataset as arrays, one entry per event.
+
+    Returns ``None`` if there are no events with latencies. ``within`` is the event's 1-based sample within
+    its epoch, ``epoch`` its 1-based epoch and ``urevent`` its 1-based ``EEG.urevent`` index (``NaN`` where the
+    event has none, and all ``NaN`` where the field is absent).
+    """
+    event_struct = eeg_struct.get("event")
+    if not isinstance(event_struct, dict) or "latency" not in event_struct:
+        return None
+    latencies = _as_float_array(event_struct["latency"])
+    number_of_events = len(latencies)
+    if number_of_events == 0:
+        return None
+
+    from_latency = np.floor((latencies - 1.0) / number_of_points) + 1.0
+    epochs = _as_float_array(event_struct["epoch"]) if "epoch" in event_struct else from_latency
+    epochs = np.where(np.isfinite(epochs), epochs, from_latency)
+    urevents = (
+        _as_float_array(event_struct["urevent"])
+        if "urevent" in event_struct
+        else np.full(number_of_events, fill_value=np.nan)
+    )
+    return dict(
+        latency=latencies,
+        epoch=epochs,
+        within=latencies - (epochs - 1.0) * number_of_points,
+        urevent=urevents,
+        label=_as_labels(event_struct.get("type"), number_of_events),
+    )
+
+
+def _read_urevents(eeg_struct: dict) -> "dict | None":
+    """Read ``EEG.urevent`` as arrays, or ``None`` if it has no latencies."""
+    urevent_struct = eeg_struct.get("urevent")
+    if not isinstance(urevent_struct, dict) or "latency" not in urevent_struct:
+        return None
+    latencies = _as_float_array(urevent_struct["latency"])
+    if len(latencies) == 0 or not np.isfinite(latencies).any():
+        return None
+    return dict(latency=latencies, label=_as_labels(urevent_struct.get("type"), len(latencies)))
+
+
+def _locking_event(events: dict, indices: np.ndarray, lock_within_sample: float) -> "int | None":
+    """The index of the epoch's time-locking event, the one at epoch time 0, or ``None`` if it has none."""
+    if len(indices) == 0:
+        return None
+    distances = np.abs(events["within"][indices] - lock_within_sample)
+    nearest = int(np.argmin(distances))
+    return int(indices[nearest]) if distances[nearest] <= _LATENCY_TOLERANCE_SAMPLES else None
+
+
+def _first_samples_from_urevent_pointers(
+    events: dict, urevents: dict, epoch_members: list, locking: list
+) -> "list[float] | None":
+    """
+    Where each epoch's first sample sat in the recording, from the ``EEG.event`` -> ``EEG.urevent`` pointers.
+
+    Every event of an epoch that points to a ``urevent`` says where the epoch started: the urevent's latency
+    less the event's latency within the epoch. They must agree; an epoch none of whose events points to a
+    ``urevent`` cannot be placed. Returns the 0-based recording sample of each epoch's first sample, or ``None``.
+    """
+    urevent_latencies = urevents["latency"]
+    first_samples = []
+    for indices, lock in zip(epoch_members, locking):
+        pointers = events["urevent"][indices]
+        valid = np.isfinite(pointers) & (pointers >= 1) & (pointers <= len(urevent_latencies))
+        indices = indices[valid]
+        starts = urevent_latencies[pointers[valid].astype("int64") - 1] - events["within"][indices]
+        indices, starts = indices[np.isfinite(starts)], starts[np.isfinite(starts)]
+        if len(starts) == 0 or np.ptp(starts) > _LATENCY_TOLERANCE_SAMPLES:
+            return None
+        # The time-locking event's own pointer, where it has one, is what EEGLAB cut the epoch around.
+        from_lock = starts[indices == lock]
+        first_samples.append(float(from_lock[0] if len(from_lock) else np.median(starts)))
+    return first_samples
+
+
+def _first_samples_from_urevent_matching(
+    events: dict, urevents: dict, epoch_members: list, locking: list, number_of_points: int
+) -> "list[float] | None":
+    """
+    Where each epoch's first sample sat in the recording, found by matching epochs to ``EEG.urevent`` without
+    the ``EEG.event`` -> ``EEG.urevent`` pointers.
+
+    An epoch matches a urevent of its time-locking event's type when the recording around that urevent looks
+    like the epoch: every event of the epoch has a urevent of its type at the same distance from the
+    time-locking one, and every urevent inside the epoch's span, of a type ``EEG.event`` still holds, is one
+    of the epoch's events. Epochs are in recording order, so each must match a later urevent than the epoch
+    before it. The match is used only if exactly one such assignment exists. Returns the 0-based recording
+    sample of each epoch's first sample, or ``None``.
+    """
+    tolerance = _LATENCY_TOLERANCE_SAMPLES
+    finite = np.isfinite(urevents["latency"])
+    order = np.argsort(urevents["latency"][finite], kind="stable")
+    latencies = urevents["latency"][finite][order]
+    keys = [_type_key(label) for label in np.asarray(urevents["label"], dtype=object)[finite][order]]
+    by_type = dict()
+    for position, key in enumerate(keys):
+        by_type.setdefault(key, []).append(position)
+    by_type = {key: np.asarray(positions, dtype="int64") for key, positions in by_type.items()}
+    latencies_by_type = {key: latencies[positions] for key, positions in by_type.items()}
+    event_keys = [_type_key(label) for label in events["label"]]
+    kept_types = [key for key in dict.fromkeys(event_keys) if key in by_type]
+
+    def count(key, anchors, low, high):
+        """How many urevents of type ``key`` lie from ``low`` to ``high`` samples after each anchor latency."""
+        of_type = latencies_by_type[key]
+        return np.searchsorted(of_type, anchors + high, side="right") - np.searchsorted(of_type, anchors + low)
+
+    candidates = []
+    for indices, lock in zip(epoch_members, locking):
+        if lock is None:
+            return None
+        offsets = dict()
+        for index in indices:
+            offsets.setdefault(event_keys[index], []).append(events["within"][index] - events["within"][lock])
+        anchors = by_type.get(event_keys[lock], np.array([], dtype="int64"))
+        # Every event of the epoch has a urevent of its type at its distance from the time-locking one.
+        for key, distances in offsets.items():
+            for distance in distances:
+                if key not in by_type:
+                    return None
+                anchors = anchors[count(key, latencies[anchors], distance - tolerance, distance + tolerance) > 0]
+        # And every urevent inside the epoch, of a type EEG.event holds, is one of its events: as many lie
+        # inside as lie near the epoch's events of that type (whose neighbourhoods are merged, not to count twice).
+        low = -(events["within"][lock] - 1.0) + tolerance
+        high = low - 2 * tolerance + number_of_points - 1
+        for key in kept_types:
+            inside = count(key, latencies[anchors], low, high)
+            near = np.zeros(len(anchors), dtype="int64")
+            for start, stop in _merged_intervals(offsets.get(key, []), tolerance):
+                if max(start, low) <= min(stop, high):
+                    near += count(key, latencies[anchors], max(start, low), min(stop, high))
+            anchors = anchors[inside == near]
+        if len(anchors) == 0:
+            return None
+        candidates.append(anchors)
+
+    # The earliest and the latest increasing assignments bound every other; if they agree, it is the only one.
+    earliest, previous = [], -1
+    for anchors in candidates:
+        found = np.searchsorted(anchors, previous, side="right")
+        if found == len(anchors):
+            return None
+        previous = int(anchors[found])
+        earliest.append(previous)
+    latest, following = [], len(latencies)
+    for anchors in reversed(candidates):
+        found = np.searchsorted(anchors, following) - 1
+        if found < 0:
+            return None
+        following = int(anchors[found])
+        latest.append(following)
+    if earliest != latest[::-1]:
+        return None
+    return [float(latencies[position] - events["within"][lock]) for position, lock in zip(earliest, locking)]
+
+
+def _merged_intervals(centers: list, half_width: float) -> list:
+    """The union of the intervals ``half_width`` either side of each center, as disjoint ``(start, stop)`` pairs."""
+    merged = []
+    for center in sorted(centers):
+        if merged and center - half_width <= merged[-1][1]:
+            merged[-1][1] = center + half_width
+        else:
+            merged.append([center - half_width, center + half_width])
+    return [tuple(interval) for interval in merged]
+
+
+def _epoch_timeline(
     eeg_struct: dict,
     sampling_frequency: float,
     number_of_points: int,
     number_of_trials: int,
     epoch_start_time: float,
-) -> "list[dict] | None":
+) -> dict:
     """
-    Recover per-epoch timing from ``EEG.event`` + ``EEG.urevent``.
+    Place the epochs of an epoched dataset on one timeline, shared with their events.
 
-    Epoched EEGLAB datasets keep, for each epoch, the original (continuous-recording) latency of its
-    time-locking event in ``EEG.urevent``. From that we recover where each epoch actually sat in the
-    source recording, so epochs can be placed on a shared, real session timeline.
+    The epochs are placed at their times in the recording they were cut from when the file says where that
+    was: from the ``EEG.event`` -> ``EEG.urevent`` pointers, or, without them, by matching the epochs' events
+    to ``EEG.urevent`` where that match is unambiguous. The events are then the unique ``EEG.urevent``
+    events, at their recording times.
+
+    Otherwise the recording times are unknown, and the epochs are laid out end to end from 0 in epoch order,
+    ``_LAID_OUT_EPOCH_GAP_SECONDS`` apart, with each epoch's ``EEG.event`` events inside it. Epochs are never
+    left on top of each other at ``EEG.xmin``, and real-time ``EEG.urevent`` events are never put beside
+    laid-out epochs.
 
     Returns
     -------
-    list of dict or None
-        One dict per epoch ``{"onset": float, "label": str}`` where ``onset`` is the real recording
-        time (seconds) of the epoch's **first sample** and ``label`` is its time-locking event type.
-        Returns ``None`` when the timing cannot be recovered (no events/urevents), so the caller can
-        fall back to epoch-relative placement.
+    dict
+        ``onsets`` (seconds, the time of each epoch's first sample), ``labels`` (the type of each epoch's
+        time-locking event, ``""`` if it has none), ``time_basis`` (``RECORDING_TIME_BASIS`` or
+        ``LAID_OUT_TIME_BASIS``) and ``events_from_urevent``.
     """
-    event_struct = eeg_struct.get("event")
-    urevent_struct = eeg_struct.get("urevent")
-    if not (isinstance(event_struct, dict) and "latency" in event_struct and "epoch" in event_struct):
-        return None
-    if not (isinstance(urevent_struct, dict) and "latency" in urevent_struct and "urevent" in event_struct):
-        return None
-
-    latencies = np.atleast_1d(event_struct["latency"]).astype("float64")
-    epochs = np.atleast_1d(event_struct["epoch"]).astype("int64")
-    urevent_refs = np.atleast_1d(event_struct["urevent"]).astype("int64")
-    types = np.atleast_1d(event_struct.get("type", np.full(len(latencies), "")))
-    urevent_latencies = np.atleast_1d(urevent_struct["latency"]).astype("float64")
-
+    events = _read_epoch_events(eeg_struct=eeg_struct, number_of_points=number_of_points)
+    urevents = _read_urevents(eeg_struct=eeg_struct)
     # 1-based within-epoch sample at the time-locking event (epoch-relative t == 0).
     lock_within_sample = 1.0 - epoch_start_time * sampling_frequency
 
-    info = []
+    epoch_members, locking, labels = [], [], []
     for epoch in range(1, number_of_trials + 1):
-        indices = np.where(epochs == epoch)[0]
-        if len(indices) == 0:
-            return None
-        within = latencies[indices] - (epoch - 1) * number_of_points
-        locking = indices[int(np.argmin(np.abs(within - lock_within_sample)))]
-        reference = int(urevent_refs[locking])
-        if reference < 1 or reference > len(urevent_latencies):
-            return None
-        locking_event_time = (urevent_latencies[reference - 1] - 1.0) / sampling_frequency
-        info.append(dict(onset=locking_event_time + epoch_start_time, label=str(types[locking]).strip()))
-    return info
+        indices = np.where(events["epoch"] == epoch)[0] if events is not None else np.array([], dtype="int64")
+        epoch_members.append(indices)
+        lock = _locking_event(events, indices, lock_within_sample) if events is not None else None
+        locking.append(lock)
+        labels.append(events["label"][lock] if lock is not None else "")
+
+    first_samples = None
+    if events is not None and urevents is not None:
+        first_samples = _first_samples_from_urevent_pointers(events, urevents, epoch_members, locking)
+        if first_samples is None:
+            first_samples = _first_samples_from_urevent_matching(
+                events, urevents, epoch_members, locking, number_of_points
+            )
+    if first_samples is not None:
+        # On the sample grid, where the latencies put it within rounding.
+        samples = np.asarray(first_samples)
+        rounded = np.round(samples)
+        samples = np.where(np.abs(samples - rounded) < 1e-3, rounded, samples)
+        if np.all(samples >= 0):
+            return dict(
+                onsets=list(samples / sampling_frequency),
+                labels=labels,
+                time_basis=RECORDING_TIME_BASIS,
+                events_from_urevent=True,
+            )
+
+    step = number_of_points + round(_LAID_OUT_EPOCH_GAP_SECONDS * sampling_frequency)
+    return dict(
+        onsets=[index * step / sampling_frequency for index in range(number_of_trials)],
+        labels=labels,
+        time_basis=LAID_OUT_TIME_BASIS,
+        events_from_urevent=False,
+    )
 
 
 def _events_from_struct(struct: dict, sampling_frequency: float, latency_to_time) -> list[dict]:
@@ -221,18 +470,20 @@ def _extract_events(
     number_of_points: int,
     number_of_trials: int,
     epoch_onsets: list,
+    events_from_urevent: bool = False,
 ) -> list[dict]:
     """
     Convert EEGLAB events into a list of ``{start_time, stop_time, label}`` dicts on the shared timeline.
 
     For epoched data, ``EEG.event`` lists each event once per *containing* epoch, so overlapping epochs
-    duplicate events; ``EEG.urevent`` holds the unique original events at their real latencies, so it is
-    used when available. Otherwise ``EEG.event`` is used: for epoched data each event is placed at its
-    epoch's real onset plus its within-epoch offset; for continuous data at its latency in seconds.
+    duplicate events; ``EEG.urevent`` holds the unique original events at their recording latencies, so it is
+    used when the epochs are at their recording times (``events_from_urevent``). Otherwise ``EEG.event`` is
+    used: for epoched data each event is placed at its epoch's onset plus its within-epoch offset; for
+    continuous data at its latency in seconds.
     """
     is_epoched = number_of_trials > 1
     urevent_struct = eeg_struct.get("urevent")
-    if is_epoched and isinstance(urevent_struct, dict) and "latency" in urevent_struct:
+    if is_epoched and events_from_urevent:
         # urevent latencies are 1-based samples in the original continuous recording.
         return _events_from_struct(
             urevent_struct, sampling_frequency, lambda index, latency: (latency - 1.0) / sampling_frequency
@@ -242,12 +493,13 @@ def _extract_events(
     if not isinstance(event_struct, dict) or "latency" not in event_struct:
         return []
 
-    epoch_indices = np.atleast_1d(event_struct["epoch"]) if (is_epoched and "epoch" in event_struct) else None
+    epoch_indices = _as_float_array(event_struct["epoch"]) if (is_epoched and "epoch" in event_struct) else None
 
     def latency_to_time(index, latency):
         if is_epoched:
+            epoch_number = epoch_indices[index] if epoch_indices is not None else np.nan
             epoch_index = (
-                int(epoch_indices[index]) - 1 if epoch_indices is not None else int((latency - 1.0) // number_of_points)
+                int(epoch_number) - 1 if np.isfinite(epoch_number) else int((latency - 1.0) // number_of_points)
             )
             within_epoch_sample = latency - epoch_index * number_of_points  # 1-based
             return epoch_onsets[epoch_index] + (within_epoch_sample - 1.0) / sampling_frequency
@@ -348,16 +600,16 @@ def _read_eeglab_recording(file_path: FilePath):
 
     Handles both EEGLAB layouts (self-contained ``.set`` with inline data, and a ``.set`` + ``.fdt``
     pair). Continuous data becomes a single-segment recording. Epoched data (``EEG.trials > 1``)
-    becomes a multi-segment recording with one segment per epoch, each segment starting at the epoch's
-    real time in the source recording (recovered from ``EEG.urevent``) so all epochs live on a shared
-    session timeline; when that timing cannot be recovered, epochs fall back to the epoch-relative
-    start (``EEG.xmin``).
+    becomes a multi-segment recording with one segment per epoch, on one timeline with the events: at the
+    epochs' times in the source recording where ``EEG.urevent`` gives them, and otherwise laid out end to end
+    from 0 (see ``_epoch_timeline``).
 
     Returns
     -------
     tuple
-        ``(recording, events, subject_metadata, epochs)`` where ``epochs`` is a list of per-epoch
-        dicts (empty for continuous data).
+        ``(recording, events, subject_metadata, epochs, time_basis)`` where ``epochs`` is a list of per-epoch
+        dicts (empty for continuous data) and ``time_basis`` says what the epochs' times are (``None`` for
+        continuous data).
     """
     from spikeinterface.core import NumpyRecording
 
@@ -389,10 +641,9 @@ def _read_eeglab_recording(file_path: FilePath):
             number_of_trials=number_of_trials,
         )
 
-    # Real first-sample time of each epoch on the shared session timeline. Recovered from urevent when
-    # possible; otherwise epochs fall back to the epoch-relative start (xmin) and simply overlap.
-    epoch_info = (
-        _extract_epoch_info(
+    # First-sample time of each epoch on the timeline it shares with the events.
+    timeline = (
+        _epoch_timeline(
             eeg_struct=eeg_struct,
             sampling_frequency=sampling_frequency,
             number_of_points=number_of_points,
@@ -402,12 +653,7 @@ def _read_eeglab_recording(file_path: FilePath):
         if is_epoched
         else None
     )
-    if is_epoched:
-        epoch_onsets = (
-            [info["onset"] for info in epoch_info] if epoch_info is not None else [epoch_start_time] * number_of_trials
-        )
-    else:
-        epoch_onsets = [0.0]
+    epoch_onsets = timeline["onsets"] if is_epoched else [0.0]
 
     # One SpikeInterface segment per epoch; each segment is (n_points, n_channels) in microvolts.
     traces_per_segment = [traces[:, :, trial_index].T.astype("float32") for trial_index in range(number_of_trials)]
@@ -427,14 +673,22 @@ def _read_eeglab_recording(file_path: FilePath):
         number_of_points=number_of_points,
         number_of_trials=number_of_trials,
         epoch_onsets=epoch_onsets,
+        events_from_urevent=is_epoched and timeline["events_from_urevent"],
     )
 
     epochs = []
     if is_epoched:
         epoch_duration = number_of_points / sampling_frequency
         for index, onset in enumerate(epoch_onsets):
-            label = epoch_info[index]["label"] if epoch_info is not None else ""
-            epochs.append(dict(epoch_index=index, start_time=onset, stop_time=onset + epoch_duration, label=label))
+            epochs.append(
+                dict(
+                    epoch_index=index,
+                    start_time=onset,
+                    stop_time=onset + epoch_duration,
+                    label=timeline["labels"][index],
+                    time_basis=timeline["time_basis"],
+                )
+            )
 
     recording = NumpyRecording(
         traces_list=traces_per_segment,
@@ -452,7 +706,7 @@ def _read_eeglab_recording(file_path: FilePath):
 
     subject_metadata = _extract_subject_metadata(eeg_struct=eeg_struct)
 
-    return recording, events, subject_metadata, epochs
+    return recording, events, subject_metadata, epochs, (timeline["time_basis"] if is_epoched else None)
 
 
 class EEGLABRecordingInterface(BaseRecordingExtractorInterface):
@@ -465,8 +719,10 @@ class EEGLABRecordingInterface(BaseRecordingExtractorInterface):
 
     Continuous datasets are written as a single ``ElectricalSeries``. Epoched datasets
     (``EEG.trials > 1``) are written as one ``ElectricalSeries`` per epoch into the same NWB file
-    (named ``ElectricalSeriesEpoch{index}``), each placed at the epoch's real time in the source
-    recording (recovered from ``EEG.urevent``) so they share one session timeline. The per-epoch
+    (named ``ElectricalSeriesEpoch{index}``), each placed at the epoch's time in the source recording where
+    ``EEG.urevent`` gives it. A file that does not say where its epochs were has them laid out end to end from
+    0 in epoch order, 1 s apart, which the epochs table's ``time_basis`` column and the series description
+    say. Either way the epochs, their series and the events share one timeline. The per-epoch
     boundaries and time-locking event types are written to the NWB ``epochs`` table. In both cases
     ``EEG.event`` markers are written to a ``TimeIntervals`` table named ``"events"`` (disable with
     ``write_events=False``; disable the epochs table with ``write_epochs=False``). Several EEGLAB datasets
@@ -497,10 +753,13 @@ class EEGLABRecordingInterface(BaseRecordingExtractorInterface):
 
     def _initialize_extractor(self, interface_kwargs: dict):
         """Read the EEGLAB file into a NumpyRecording, caching events, subject info, and epochs."""
-        recording, events, subject_info, epochs = _read_eeglab_recording(file_path=interface_kwargs["file_path"])
+        recording, events, subject_info, epochs, time_basis = _read_eeglab_recording(
+            file_path=interface_kwargs["file_path"]
+        )
         self._eeglab_events = events
         self._eeglab_subject_info = subject_info
         self._eeglab_epochs = epochs
+        self._eeglab_time_basis = time_basis
         return recording
 
     def __init__(
@@ -547,6 +806,12 @@ class EEGLABRecordingInterface(BaseRecordingExtractorInterface):
     def get_metadata(self, *, use_new_metadata_format: bool = True) -> DeepDict:
         metadata = super().get_metadata(use_new_metadata_format=use_new_metadata_format)
         description = "EEG data imported from an EEGLAB dataset."
+        if getattr(self, "_eeglab_time_basis", None) == LAID_OUT_TIME_BASIS:
+            description += (
+                " The dataset is epoched and does not say where its epochs were in the recording, so the epochs are"
+                f" laid out end to end from 0 s in epoch order, {_LAID_OUT_EPOCH_GAP_SECONDS:g} s apart: their times,"
+                " and those of their events, are not recording times."
+            )
         if use_new_metadata_format:
             metadata["Ecephys"]["ElectricalSeries"][self.metadata_key]["description"] = description
         elif self.es_key is not None:
@@ -591,7 +856,7 @@ class EEGLABRecordingInterface(BaseRecordingExtractorInterface):
 
         Continuous datasets are written as one ``ElectricalSeries``. Epoched datasets are written as one
         ``ElectricalSeries`` per epoch (named ``ElectricalSeriesEpoch{index}``) sharing a single
-        electrodes table, each placed at the epoch's real time on the shared session timeline.
+        electrodes table, each starting at its epoch's start time in the ``epochs`` table.
 
         Parameters
         ----------
@@ -639,7 +904,11 @@ class EEGLABRecordingInterface(BaseRecordingExtractorInterface):
             nwbfile=nwbfile,
             file_path=self.source_data["file_path"],
             name="events",
-            description="Events imported from the EEGLAB EEG.event structure.",
+            description=(
+                "Events imported from the EEGLAB EEG.event structure (from EEG.urevent, the unique events, for "
+                "epoched datasets whose epochs are at their recording times), on the timeline of the dataset's "
+                "series and epochs."
+            ),
             columns={"label": "The EEGLAB event type."},
             rows=[
                 dict(start_time=event["start_time"], stop_time=event["stop_time"], label=event["label"])
@@ -651,7 +920,7 @@ class EEGLABRecordingInterface(BaseRecordingExtractorInterface):
 
     def _add_epochs_to_nwbfile(self, nwbfile: NWBFile):
         """
-        Write per-epoch boundaries (real session times) and locking-event types to the epochs table.
+        Write per-epoch boundaries, locking-event types and what the times are to the epochs table.
 
         ``add_epoch_column`` is not used: it cannot extend an epochs table that already has rows, which another
         interface in the same ``ConverterPipe``, or the caller of a pre-built ``NWBFile``, may have written.
@@ -661,12 +930,18 @@ class EEGLABRecordingInterface(BaseRecordingExtractorInterface):
             file_path=self.source_data["file_path"],
             name="epochs",
             description=(
-                "Epochs of EEGLAB datasets, at their real times on the session timeline. Each epoch is written "
-                "as its own ElectricalSeries."
+                "Epochs of EEGLAB datasets. Each epoch is written as its own ElectricalSeries, starting at the "
+                "epoch's start_time. The time_basis column says what the times are."
             ),
             columns={
                 "epoch_index": "0-based index of the epoch (EEGLAB trial).",
                 "label": "Type of the time-locking event for the epoch.",
+                "time_basis": (
+                    f"'{RECORDING_TIME_BASIS}': the epoch's time in the recording it was cut from, as EEG.urevent gives "
+                    f"it. '{LAID_OUT_TIME_BASIS}': the dataset does not say where its epochs were in that recording, "
+                    f"so they are laid out end to end from 0 s in epoch order, {_LAID_OUT_EPOCH_GAP_SECONDS:g} s apart, "
+                    "and the time is not a recording time."
+                ),
             },
             rows=[
                 dict(
@@ -674,6 +949,7 @@ class EEGLABRecordingInterface(BaseRecordingExtractorInterface):
                     stop_time=epoch["stop_time"],
                     epoch_index=epoch["epoch_index"],
                     label=epoch["label"],
+                    time_basis=epoch["time_basis"],
                 )
                 for epoch in self._eeglab_epochs
             ],

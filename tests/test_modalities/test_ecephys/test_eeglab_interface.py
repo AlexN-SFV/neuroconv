@@ -503,8 +503,7 @@ class TestOneChannel:
     pymatreader squeezes a one-channel dataset's channel axis away.
 
     An epoched one is read back as ``(n_points, n_trials)``, which the inline-data reader took for a transposed
-    ``(n_points, n_channels)`` recording: every epoch was written with samples from other epochs. Found on
-    figshare 31359616 (human-STN-delta_data), 54 of whose 296 ``.set`` files are one channel and epoched.
+    ``(n_points, n_channels)`` recording: every epoch was written with samples from other epochs.
     """
 
     @pytest.mark.parametrize("layout", ["EEG struct", "top-level variables"])
@@ -586,3 +585,251 @@ class TestInlineDataShapes:
 
         with pytest.raises(ValueError, match=r"'rec\.set' has a data array of shape \(4, 19\)"):
             _get_inline_data(Path("rec.set"), np.zeros((4, 19)), 4, 6, 3)
+
+
+def _cut_epochs(urevent_types, urevent_latencies, locking, *, xmin, points, pointers=True, channels=1):
+    """
+    An epoched EEG struct cut from a synthetic continuous recording, as EEGLAB's ``pop_epoch`` cuts one.
+
+    Each epoch is around the urevent at the 0-based index in ``locking``; its first sample is the recording
+    sample nearest ``xmin`` seconds from that urevent, and it holds every urevent inside it. The recording is a
+    ramp whose every sample is its own 0-based index, so a sample read back says where it came from.
+    """
+    urevent_latencies = np.asarray(urevent_latencies, dtype="float64")
+    events = dict(type=[], latency=[], epoch=[], urevent=[])
+    traces = np.empty((channels, points, len(locking)), dtype="float32")
+    for epoch, lock in enumerate(locking):
+        first = round(urevent_latencies[lock] + xmin * SAMPLING_FREQUENCY)  # 1-based recording latency
+        traces[:, :, epoch] = np.arange(first - 1, first - 1 + points, dtype="float32")
+        for index, latency in enumerate(urevent_latencies):
+            within = latency - first + 1
+            if 1 <= within <= points:
+                events["type"].append(urevent_types[index])
+                events["latency"].append(epoch * points + within)
+                events["epoch"].append(epoch + 1)
+                events["urevent"].append(index + 1)
+    if not pointers:
+        del events["urevent"]
+    eeg = dict(
+        setname="synthetic-epoched",
+        srate=SAMPLING_FREQUENCY,
+        nbchan=channels,
+        pnts=points,
+        trials=len(locking),
+        xmin=xmin,
+        data=traces if channels > 1 else traces[0],
+        chanlocs=dict(labels=CHANNEL_LABELS[:channels] if channels > 1 else "Cz"),
+        event={key: np.asarray(value) if key != "type" else value for key, value in events.items()},
+        urevent=dict(type=list(urevent_types), latency=urevent_latencies),
+    )
+    return eeg
+
+
+def _interface(tmp_path, eeg, name="epoched.set"):
+    set_path = tmp_path / name
+    savemat(str(set_path), {"EEG": eeg}, do_compression=True)
+    return EEGLABRecordingInterface(file_path=set_path)
+
+
+def _assert_one_timeline(interface):
+    """The series start where the epochs table says, and every event lies inside one of them."""
+    recording = interface.recording_extractor
+    epochs = interface._eeglab_epochs
+    starts = [recording.get_times(segment_index=index)[0] for index in range(recording.get_num_segments())]
+    np.testing.assert_allclose(starts, [epoch["start_time"] for epoch in epochs])
+    for event in interface._eeglab_events:
+        assert any(epoch["start_time"] <= event["start_time"] < epoch["stop_time"] for epoch in epochs), event
+
+
+def _assert_laid_out(interface, points):
+    """Epochs end to end from 0 in epoch order, a second apart, each with its own samples."""
+    epochs = interface._eeglab_epochs
+    step = (points + SAMPLING_FREQUENCY) / SAMPLING_FREQUENCY
+    np.testing.assert_allclose(
+        [epoch["start_time"] for epoch in epochs], [index * step for index in range(len(epochs))]
+    )
+    assert {epoch["time_basis"] for epoch in epochs} == {"laid out"}
+    assert min(event["start_time"] for event in interface._eeglab_events) >= 0.0
+    _assert_one_timeline(interface)
+
+
+# A recording of "go" and "stop" urevents: the go cues at 557 and 1069 have a stop signal 0.5 s after them.
+_TYPES = ["go", "go", "stop", "go", "go", "stop", "go", "go"]
+_LATENCIES = [301.0, 557.0, 621.0, 813.0, 1069.0, 1133.0, 1325.0, 1700.0]
+
+
+class TestEpochTimeline:
+    """
+    The epochs, their series and the events share one timeline: the recording's where the file says where
+    the epochs were, and otherwise one with the epochs laid out end to end from 0 (never all at ``EEG.xmin``).
+    """
+
+    def test_pointers_place_epochs_at_their_recording_samples(self, tmp_path):
+        eeg = _cut_epochs(_TYPES, _LATENCIES, [0, 1, 3, 4], xmin=-0.5, points=192)
+        interface = _interface(tmp_path, eeg)
+        recording = interface.recording_extractor
+        for segment in range(recording.get_num_segments()):
+            # Each sample is its recording sample index: placed on the recording's sample grid exactly.
+            np.testing.assert_array_equal(
+                np.round(recording.get_times(segment_index=segment) * SAMPLING_FREQUENCY),
+                recording.get_traces(segment_index=segment)[:, 0],
+            )
+        assert {epoch["time_basis"] for epoch in interface._eeglab_epochs} == {"recording"}
+        assert [epoch["label"] for epoch in interface._eeglab_epochs] == ["go"] * 4
+        # The events are the unique urevents, at their recording times.
+        np.testing.assert_allclose(
+            [event["start_time"] for event in interface._eeglab_events],
+            (np.asarray(_LATENCIES) - 1.0) / SAMPLING_FREQUENCY,
+        )
+
+    def test_a_fractional_urevent_latency_still_puts_the_epoch_on_the_sample_grid(self, tmp_path):
+        """EEGLAB starts the epoch at the nearest sample, so its locking event is a fraction off its 0."""
+        latencies = [301.4, 557.0, 813.0, 1069.0]
+        eeg = _cut_epochs(["go"] * 4, latencies, [0, 1, 2], xmin=-0.5, points=192)
+        interface = _interface(tmp_path, eeg)
+        recording = interface.recording_extractor
+        np.testing.assert_array_equal(
+            np.round(recording.get_times(segment_index=0) * SAMPLING_FREQUENCY),
+            recording.get_traces(segment_index=0)[:, 0],
+        )
+        # round(301.4 - 64) = 237, the 1-based latency of the epoch's first sample.
+        assert recording.get_times(segment_index=0)[0] * SAMPLING_FREQUENCY == pytest.approx(236.0)
+
+    def test_without_pointers_epochs_are_matched_to_urevents(self, tmp_path):
+        """
+        Every go cue but the one at 557 is epoched (rejected, say): which go cue each epoch is, is still clear.
+
+        A lone go cue's epoch cannot be the 557 or 1069 one, whose spans hold a stop signal; the epoch holding a
+        stop signal comes after two lone ones, so it is 1069's; and the last two are the last two go cues.
+        """
+        eeg = _cut_epochs(_TYPES, _LATENCIES, [0, 3, 4, 6, 7], xmin=-0.5, points=192, pointers=False)
+        assert "urevent" not in eeg["event"]
+        interface = _interface(tmp_path, eeg)
+        recording = interface.recording_extractor
+        for segment in range(recording.get_num_segments()):
+            np.testing.assert_array_equal(
+                np.round(recording.get_times(segment_index=segment) * SAMPLING_FREQUENCY),
+                recording.get_traces(segment_index=segment)[:, 0],
+            )
+        assert {epoch["time_basis"] for epoch in interface._eeglab_epochs} == {"recording"}
+        assert len(interface._eeglab_events) == len(_LATENCIES)
+
+    def test_without_pointers_epochs_locked_to_different_types_are_matched(self, tmp_path):
+        """A trial cut twice, around its go cue and around its stop signal, as a stop-signal analysis does."""
+        eeg = _cut_epochs(_TYPES, _LATENCIES, [1, 2, 4, 5], xmin=-1.0, points=256, pointers=False)
+        interface = _interface(tmp_path, eeg)
+        epochs = interface._eeglab_epochs
+        assert [epoch["label"] for epoch in epochs] == ["go", "stop", "go", "stop"]
+        assert {epoch["time_basis"] for epoch in epochs} == {"recording"}
+        recording = interface.recording_extractor
+        for segment in range(recording.get_num_segments()):
+            np.testing.assert_array_equal(
+                np.round(recording.get_times(segment_index=segment) * SAMPLING_FREQUENCY),
+                recording.get_traces(segment_index=segment)[:, 0],
+            )
+
+    def test_without_pointers_a_match_left_open_lays_the_epochs_out(self, tmp_path):
+        """As above, without the last go cue's epoch: the one before could be either of the last two."""
+        eeg = _cut_epochs(_TYPES, _LATENCIES, [0, 3, 4, 6], xmin=-0.5, points=192, pointers=False)
+        _assert_laid_out(_interface(tmp_path, eeg), points=192)
+
+    def test_without_pointers_an_ambiguous_match_lays_the_epochs_out(self, tmp_path):
+        """
+        Two of three lone go cues, 3 s apart, could be any two of them: their recording times are unknown.
+
+        The urevents are left out of the events too, rather than put at recording times beside laid-out epochs.
+        """
+        latencies = [301.0, 685.0, 1069.0]
+        eeg = _cut_epochs(["go"] * 3, latencies, [0, 2], xmin=-0.5, points=192, pointers=False)
+        interface = _interface(tmp_path, eeg)
+        _assert_laid_out(interface, points=192)
+        assert len(interface._eeglab_events) == 2
+        assert [event["start_time"] for event in interface._eeglab_events] == pytest.approx([0.5, 0.5 + 192 / 128 + 1])
+
+    def test_without_pointers_every_urevent_epoched_is_matched(self, tmp_path):
+        """With as many epochs as candidate urevents, in order, there is one assignment."""
+        latencies = [301.0, 685.0, 1069.0]
+        eeg = _cut_epochs(["go"] * 3, latencies, [0, 1, 2], xmin=-0.5, points=192, pointers=False)
+        interface = _interface(tmp_path, eeg)
+        assert {epoch["time_basis"] for epoch in interface._eeglab_epochs} == {"recording"}
+        np.testing.assert_allclose(
+            [epoch["start_time"] for epoch in interface._eeglab_epochs],
+            (np.asarray(latencies) - 1.0) / SAMPLING_FREQUENCY - 0.5,
+        )
+
+    def test_without_pointers_urevents_of_other_types_lay_the_epochs_out(self, tmp_path):
+        """The epochs' events were rewritten after epoching, so no urevent is of their types."""
+        eeg = _cut_epochs(_TYPES, _LATENCIES, [0, 1, 3], xmin=-0.5, points=192, pointers=False)
+        eeg["urevent"]["type"] = ["trigger on"] * len(_LATENCIES)
+        interface = _interface(tmp_path, eeg)
+        _assert_laid_out(interface, points=192)
+        assert {event["label"] for event in interface._eeglab_events} == {"go", "stop"}
+
+    def test_epochs_in_another_order_than_the_recording_are_laid_out(self, tmp_path):
+        """The epoch holding the stop signal can only be the second go cue's, the other only the first one's."""
+        eeg = _cut_epochs(_TYPES[:3], _LATENCIES[:3], [1, 0], xmin=-0.5, points=192, pointers=False)
+        _assert_laid_out(_interface(tmp_path, eeg), points=192)
+
+    def test_an_epoch_without_pointers_lays_every_epoch_out(self, tmp_path):
+        """Used to leave the epochs at xmin with the urevents at recording times, where no epoch had data."""
+        latencies = [301.0, 685.0, 1069.0, 1453.0]
+        eeg = _cut_epochs(["go"] * 4, latencies, [0, 1, 2], xmin=-0.5, points=192)
+        # Epoch 1's event lost its pointer; and three lone go cues of four cannot be matched either.
+        eeg["event"]["urevent"] = np.array([1.0, np.nan, 3.0])
+        interface = _interface(tmp_path, eeg)
+        _assert_laid_out(interface, points=192)
+        assert len(interface._eeglab_events) == 3
+
+    def test_pointers_that_disagree_are_not_trusted(self, tmp_path):
+        """Two events of one epoch pointing to urevents that put the epoch in two places."""
+        eeg = _cut_epochs(_TYPES, _LATENCIES, [1, 4], xmin=-0.5, points=192)
+        eeg["event"]["urevent"] = np.array([2, 6, 5, 6])
+        eeg["urevent"]["type"] = ["cue"] * len(_LATENCIES)
+        _assert_laid_out(_interface(tmp_path, eeg), points=192)
+
+    def test_an_epoch_placed_before_the_recording_lays_the_epochs_out(self, tmp_path):
+        eeg = _cut_epochs(["go"] * 3, [301.0, 685.0, 1069.0], [0, 1, 2], xmin=-0.5, points=192)
+        eeg["urevent"]["latency"] = np.asarray([30.0, 685.0, 1069.0])
+        _assert_laid_out(_interface(tmp_path, eeg), points=192)
+
+    def test_no_urevent_lays_the_epochs_out_with_their_events_inside(self, tmp_path):
+        """
+        Every epoch used to start at xmin, so they lay on top of each other and events before their epoch's
+        locking event were before 0.
+        """
+        eeg = _cut_epochs(_TYPES, _LATENCIES, [1, 2, 4, 5], xmin=-1.0, points=256, pointers=False)
+        del eeg["urevent"]
+        interface = _interface(tmp_path, eeg)
+        _assert_laid_out(interface, points=256)
+        # Each epoch holds its own copy of an event two epochs share, at the same place within it.
+        events = interface._eeglab_events
+        assert [event["label"] for event in events] == ["go", "stop", "go", "stop", "go", "stop", "go", "stop"]
+        step = (256 + SAMPLING_FREQUENCY) / SAMPLING_FREQUENCY
+        np.testing.assert_allclose(
+            [event["start_time"] for event in events],
+            [1.0, 1.5, step + 0.5, step + 1.0, 2 * step + 1.0, 2 * step + 1.5, 3 * step + 0.5, 3 * step + 1.0],
+        )
+
+    def test_laid_out_epochs_say_so_in_the_file(self, tmp_path):
+        eeg = _cut_epochs(["go"] * 3, [301.0, 685.0, 1069.0], [0, 2], xmin=-0.5, points=192, channels=4)
+        del eeg["urevent"]
+        interface = _interface(tmp_path, eeg)
+        nwbfile_path = tmp_path / "laid_out.nwb"
+        interface.run_conversion(nwbfile_path=nwbfile_path, metadata=_session_metadata(interface), overwrite=True)
+        with NWBHDF5IO(path=str(nwbfile_path), mode="r") as io:
+            nwbfile = io.read()
+            epochs = nwbfile.epochs.to_dataframe()
+            assert list(epochs["time_basis"]) == ["laid out", "laid out"]
+            np.testing.assert_allclose(epochs["start_time"], [0.0, (192 + 128) / 128])
+            assert "laid out" in nwbfile.epochs["time_basis"].description
+            for name, start in zip(sorted(nwbfile.acquisition), epochs["start_time"]):
+                series = nwbfile.acquisition[name]
+                assert series.starting_time == pytest.approx(start)
+                assert "not recording times" in series.description
+
+    def test_recording_epochs_say_so_in_the_file(self, tmp_path):
+        eeg = _cut_epochs(["go"] * 3, [301.0, 685.0, 1069.0], [0, 2], xmin=-0.5, points=192, channels=4)
+        interface = _interface(tmp_path, eeg)
+        nwbfile = interface.create_nwbfile(metadata=_session_metadata(interface))
+        assert list(nwbfile.epochs.to_dataframe()["time_basis"]) == ["recording", "recording"]
+        assert all("not recording times" not in series.description for series in nwbfile.acquisition.values())
