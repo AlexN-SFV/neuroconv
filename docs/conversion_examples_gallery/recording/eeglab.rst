@@ -70,8 +70,9 @@ which the epochs table's ``time_basis`` column names:
 
 * ``"recording"``: each series is placed at the epoch's time in the recording it was cut from, and the
   unique ``EEG.urevent`` events are written at their times in that recording. The epochs' times come from
-  the ``EEG.event`` -> ``EEG.urevent`` pointers or, where a pipeline dropped those, from matching each
-  epoch's events to ``EEG.urevent`` by type and spacing, when only one match is possible.
+  the ``EEG.event`` -> ``EEG.urevent`` pointers or, for epochs whose pointers a pipeline dropped, from
+  matching each such epoch's events to ``EEG.urevent`` by type and spacing, around the epochs the pointers
+  place, when only one match is possible.
 * ``"laid out"``: the file does not say where its epochs were in the recording (no ``EEG.urevent``, or one
   the epochs cannot be matched to unambiguously). The epochs are then laid out end to end from 0 s in
   epoch order, 1 s apart, with each epoch's ``EEG.event`` events inside it; the series description says

@@ -4,6 +4,7 @@ These tests build small synthetic EEGLAB datasets (both the self-contained ``.se
 ``.set`` + ``.fdt`` pair layout) so they run without any external data or network access.
 """
 
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -591,19 +592,24 @@ def _cut_epochs(urevent_types, urevent_latencies, locking, *, xmin, points, poin
     """
     An epoched EEG struct cut from a synthetic continuous recording, as EEGLAB's ``pop_epoch`` cuts one.
 
-    Each epoch is around the urevent at the 0-based index in ``locking``; its first sample is the recording
-    sample nearest ``xmin`` seconds from that urevent, and it holds every urevent inside it. The recording is a
-    ramp whose every sample is its own 0-based index, so a sample read back says where it came from.
+    Each epoch is around the urevent at the 0-based index in ``locking``. As in EEGLAB's ``epoch.m``, its first
+    sample is ``floor(locking latency) + round(xmin * srate)`` and it holds the urevents from
+    ``floor(locking latency) + xmin * srate`` up to ``points`` samples on; as ``pop_epoch.m`` writes them, the
+    locking event is at exactly ``1 - xmin * srate`` within the epoch and the others keep their distance to it,
+    fraction and all. The recording is a ramp whose every sample is its own 0-based index, so a sample read back
+    says where it came from.
     """
     urevent_latencies = np.asarray(urevent_latencies, dtype="float64")
+    offset = round(xmin * SAMPLING_FREQUENCY)
     events = dict(type=[], latency=[], epoch=[], urevent=[])
     traces = np.empty((channels, points, len(locking)), dtype="float32")
     for epoch, lock in enumerate(locking):
-        first = round(urevent_latencies[lock] + xmin * SAMPLING_FREQUENCY)  # 1-based recording latency
+        locking_sample = math.floor(urevent_latencies[lock])
+        first = locking_sample + offset  # 1-based recording latency of the epoch's first sample
         traces[:, :, epoch] = np.arange(first - 1, first - 1 + points, dtype="float32")
         for index, latency in enumerate(urevent_latencies):
-            within = latency - first + 1
-            if 1 <= within <= points:
+            within = latency - urevent_latencies[lock] - offset + 1
+            if locking_sample + offset <= latency < locking_sample + offset + points:
                 events["type"].append(urevent_types[index])
                 events["latency"].append(epoch * points + within)
                 events["epoch"].append(epoch + 1)
@@ -682,18 +688,25 @@ class TestEpochTimeline:
             (np.asarray(_LATENCIES) - 1.0) / SAMPLING_FREQUENCY,
         )
 
-    def test_a_fractional_urevent_latency_still_puts_the_epoch_on_the_sample_grid(self, tmp_path):
-        """EEGLAB starts the epoch at the nearest sample, so its locking event is a fraction off its 0."""
-        latencies = [301.4, 557.0, 813.0, 1069.0]
-        eeg = _cut_epochs(["go"] * 4, latencies, [0, 1, 2], xmin=-0.5, points=192)
+    @pytest.mark.parametrize("fraction", [0.4, 0.6])
+    @pytest.mark.parametrize("pointers", [True, False], ids=["pointers", "matching"])
+    def test_a_fractional_urevent_latency_still_puts_the_epoch_on_the_sample_grid(self, tmp_path, fraction, pointers):
+        """
+        EEGLAB starts the epoch at floor(301.x) - 64 and writes its locking event at exactly 65 within it, so the
+        urevent's fraction is not the epoch's: the epoch starts at 0-based sample 236 either way.
+        """
+        latencies = [301.0 + fraction, 685.0, 1069.0]
+        eeg = _cut_epochs(["go"] * 3, latencies, [0, 1, 2], xmin=-0.5, points=192, pointers=pointers)
+        assert eeg["event"]["latency"][0] == 65.0
         interface = _interface(tmp_path, eeg)
         recording = interface.recording_extractor
-        np.testing.assert_array_equal(
-            np.round(recording.get_times(segment_index=0) * SAMPLING_FREQUENCY),
-            recording.get_traces(segment_index=0)[:, 0],
-        )
-        # round(301.4 - 64) = 237, the 1-based latency of the epoch's first sample.
-        assert recording.get_times(segment_index=0)[0] * SAMPLING_FREQUENCY == pytest.approx(236.0)
+        assert {epoch["time_basis"] for epoch in interface._eeglab_epochs} == {"recording"}
+        for segment in range(recording.get_num_segments()):
+            np.testing.assert_array_equal(
+                recording.get_times(segment_index=segment) * SAMPLING_FREQUENCY,
+                recording.get_traces(segment_index=segment)[:, 0],
+            )
+        assert recording.get_times(segment_index=0)[0] * SAMPLING_FREQUENCY == 236.0
 
     def test_without_pointers_epochs_are_matched_to_urevents(self, tmp_path):
         """
@@ -770,22 +783,65 @@ class TestEpochTimeline:
         eeg = _cut_epochs(_TYPES[:3], _LATENCIES[:3], [1, 0], xmin=-0.5, points=192, pointers=False)
         _assert_laid_out(_interface(tmp_path, eeg), points=192)
 
-    def test_an_epoch_without_pointers_lays_every_epoch_out(self, tmp_path):
-        """Used to leave the epochs at xmin with the urevents at recording times, where no epoch had data."""
+    def test_an_epoch_without_pointers_is_matched_around_the_epochs_with_them(self, tmp_path):
+        """
+        Epochs 0 and 2 point to the first and third of four lone go cues, so epoch 1 can only be the second.
+
+        Without its pointer this file used to leave every epoch at xmin, with the urevents at recording times.
+        """
         latencies = [301.0, 685.0, 1069.0, 1453.0]
         eeg = _cut_epochs(["go"] * 4, latencies, [0, 1, 2], xmin=-0.5, points=192)
-        # Epoch 1's event lost its pointer; and three lone go cues of four cannot be matched either.
         eeg["event"]["urevent"] = np.array([1.0, np.nan, 3.0])
+        interface = _interface(tmp_path, eeg)
+        recording = interface.recording_extractor
+        assert {epoch["time_basis"] for epoch in interface._eeglab_epochs} == {"recording"}
+        for segment in range(recording.get_num_segments()):
+            np.testing.assert_array_equal(
+                recording.get_times(segment_index=segment) * SAMPLING_FREQUENCY,
+                recording.get_traces(segment_index=segment)[:, 0],
+            )
+        assert len(interface._eeglab_events) == 4
+
+    def test_epochs_without_pointers_that_cannot_be_matched_lay_every_epoch_out(self, tmp_path):
+        """Only epoch 0 points to its urevent: epochs 1 and 2 could be any two of the three go cues after it."""
+        latencies = [301.0, 685.0, 1069.0, 1453.0]
+        eeg = _cut_epochs(["go"] * 4, latencies, [0, 1, 2], xmin=-0.5, points=192)
+        eeg["event"]["urevent"] = np.array([1.0, np.nan, np.nan])
         interface = _interface(tmp_path, eeg)
         _assert_laid_out(interface, points=192)
         assert len(interface._eeglab_events) == 3
 
     def test_pointers_that_disagree_are_not_trusted(self, tmp_path):
-        """Two events of one epoch pointing to urevents that put the epoch in two places."""
+        """
+        Epoch 0's go cue points to the second go-with-stop trial, its stop signal to the first: no pointer is
+        trusted, and matching places both epochs (each could be either trial, but only one order fits).
+        """
+        from neuroconv.datainterfaces.ecephys.eeglab.eeglabdatainterface import (
+            _first_samples_from_urevent_pointers,
+            _locking_event,
+            _read_epoch_events,
+            _read_urevents,
+        )
+
         eeg = _cut_epochs(_TYPES, _LATENCIES, [1, 4], xmin=-0.5, points=192)
-        eeg["event"]["urevent"] = np.array([2, 6, 5, 6])
-        eeg["urevent"]["type"] = ["cue"] * len(_LATENCIES)
-        _assert_laid_out(_interface(tmp_path, eeg), points=192)
+        eeg["event"]["urevent"] = np.array([5, 3, 5, 6])
+
+        events, urevents = _read_epoch_events(eeg, 192), _read_urevents(eeg)
+        members = [np.where(events["epoch"] == epoch)[0] for epoch in (1, 2)]
+        locking = [_locking_event(events, indices, 65.0) for indices in members]
+        assert _first_samples_from_urevent_pointers(events, urevents, members, locking) is None
+
+        interface = _interface(tmp_path, eeg)
+        recording = interface.recording_extractor
+        assert {epoch["time_basis"] for epoch in interface._eeglab_epochs} == {"recording"}
+        np.testing.assert_array_equal(
+            [recording.get_times(segment_index=segment)[0] * SAMPLING_FREQUENCY for segment in (0, 1)], [492, 1004]
+        )
+        for segment in (0, 1):
+            np.testing.assert_array_equal(
+                recording.get_times(segment_index=segment) * SAMPLING_FREQUENCY,
+                recording.get_traces(segment_index=segment)[:, 0],
+            )
 
     def test_an_epoch_placed_before_the_recording_lays_the_epochs_out(self, tmp_path):
         eeg = _cut_epochs(["go"] * 3, [301.0, 685.0, 1069.0], [0, 1, 2], xmin=-0.5, points=192)

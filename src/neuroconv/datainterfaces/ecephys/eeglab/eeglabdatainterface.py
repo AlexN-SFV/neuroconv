@@ -147,8 +147,10 @@ def _coerce_coordinate(values, number_of_channels: int):
 # Epochs whose recording times a file does not give are laid out end to end from 0, this far apart, so the gap
 # between them shows they were not recorded back to back.
 _LAID_OUT_EPOCH_GAP_SECONDS = 1.0
-# How far apart, in samples, two latencies of one event may be and still be taken as the same. EEGLAB rounds
-# where an epoch starts to a sample, so an event's latency within its epoch can be off by half a sample.
+# How far apart, in samples, two latencies of one event may be and still be taken as the same. pop_epoch keeps
+# the distances between an epoch's events exactly, but pop_resample rescales an epoched dataset's EEG.event
+# latencies from the start of their epoch and its EEG.urevent latencies from the start of the recording's
+# segments, so after resampling the two can disagree by a fraction of a sample.
 _LATENCY_TOLERANCE_SAMPLES = 1.0
 
 RECORDING_TIME_BASIS = "recording"
@@ -261,13 +263,14 @@ def _locking_event(events: dict, indices: np.ndarray, lock_within_sample: float)
 
 def _first_samples_from_urevent_pointers(
     events: dict, urevents: dict, epoch_members: list, locking: list
-) -> "list[float] | None":
+) -> "list[float | None] | None":
     """
     Where each epoch's first sample sat in the recording, from the ``EEG.event`` -> ``EEG.urevent`` pointers.
 
     Every event of an epoch that points to a ``urevent`` says where the epoch started: the urevent's latency
-    less the event's latency within the epoch. They must agree; an epoch none of whose events points to a
-    ``urevent`` cannot be placed. Returns the 0-based recording sample of each epoch's first sample, or ``None``.
+    less the event's latency within the epoch (see ``_epoch_timeline`` for the fraction this leaves). They must
+    agree. Returns, for each epoch, that latency, or ``None`` for an epoch none of whose events points to a
+    ``urevent``; or ``None`` altogether if an epoch's pointers disagree, since then none can be trusted.
     """
     urevent_latencies = urevents["latency"]
     first_samples = []
@@ -277,7 +280,10 @@ def _first_samples_from_urevent_pointers(
         indices = indices[valid]
         starts = urevent_latencies[pointers[valid].astype("int64") - 1] - events["within"][indices]
         indices, starts = indices[np.isfinite(starts)], starts[np.isfinite(starts)]
-        if len(starts) == 0 or np.ptp(starts) > _LATENCY_TOLERANCE_SAMPLES:
+        if len(starts) == 0:
+            first_samples.append(None)
+            continue
+        if np.ptp(starts) > _LATENCY_TOLERANCE_SAMPLES:
             return None
         # The time-locking event's own pointer, where it has one, is what EEGLAB cut the epoch around.
         from_lock = starts[indices == lock]
@@ -286,7 +292,7 @@ def _first_samples_from_urevent_pointers(
 
 
 def _first_samples_from_urevent_matching(
-    events: dict, urevents: dict, epoch_members: list, locking: list, number_of_points: int
+    events: dict, urevents: dict, epoch_members: list, locking: list, number_of_points: int, known: list
 ) -> "list[float] | None":
     """
     Where each epoch's first sample sat in the recording, found by matching epochs to ``EEG.urevent`` without
@@ -295,9 +301,11 @@ def _first_samples_from_urevent_matching(
     An epoch matches a urevent of its time-locking event's type when the recording around that urevent looks
     like the epoch: every event of the epoch has a urevent of its type at the same distance from the
     time-locking one, and every urevent inside the epoch's span, of a type ``EEG.event`` still holds, is one
-    of the epoch's events. Epochs are in recording order, so each must match a later urevent than the epoch
-    before it. The match is used only if exactly one such assignment exists. Returns the 0-based recording
-    sample of each epoch's first sample, or ``None``.
+    of the epoch's events. An epoch whose start ``known`` gives (from its pointers) matches only the urevent
+    there. Epochs are in recording order, so each must match a later urevent than the epoch before it. The
+    match is used only if exactly one such assignment exists. Returns the latency less the time-locking
+    event's latency within its epoch, for each epoch, as ``_first_samples_from_urevent_pointers`` does; or
+    ``None``.
     """
     tolerance = _LATENCY_TOLERANCE_SAMPLES
     finite = np.isfinite(urevents["latency"])
@@ -318,13 +326,20 @@ def _first_samples_from_urevent_matching(
         return np.searchsorted(of_type, anchors + high, side="right") - np.searchsorted(of_type, anchors + low)
 
     candidates = []
-    for indices, lock in zip(epoch_members, locking):
+    for indices, lock, start in zip(epoch_members, locking, known):
         if lock is None:
             return None
+        anchors = by_type.get(event_keys[lock], np.array([], dtype="int64"))
+        if start is not None:
+            # Its pointers say where it is: only the urevent of its locking event's type there.
+            anchors = anchors[np.abs(latencies[anchors] - events["within"][lock] - start) <= tolerance]
+            if len(anchors) == 0:
+                return None
+            candidates.append(anchors)
+            continue
         offsets = dict()
         for index in indices:
             offsets.setdefault(event_keys[index], []).append(events["within"][index] - events["within"][lock])
-        anchors = by_type.get(event_keys[lock], np.array([], dtype="int64"))
         # Every event of the epoch has a urevent of its type at its distance from the time-locking one.
         for key, distances in offsets.items():
             for distance in distances:
@@ -419,16 +434,25 @@ def _epoch_timeline(
 
     first_samples = None
     if events is not None and urevents is not None:
-        first_samples = _first_samples_from_urevent_pointers(events, urevents, epoch_members, locking)
-        if first_samples is None:
+        known = _first_samples_from_urevent_pointers(events, urevents, epoch_members, locking)
+        if known is not None and all(start is not None for start in known):
+            first_samples = known
+        else:
+            # Epochs some of whose pointers are missing are matched, around the ones the pointers place.
             first_samples = _first_samples_from_urevent_matching(
-                events, urevents, epoch_members, locking, number_of_points
+                events,
+                urevents,
+                epoch_members,
+                locking,
+                number_of_points,
+                known=known if known is not None else [None] * number_of_trials,
             )
     if first_samples is not None:
-        # On the sample grid, where the latencies put it within rounding.
-        samples = np.asarray(first_samples)
-        rounded = np.round(samples)
-        samples = np.where(np.abs(samples - rounded) < 1e-3, rounded, samples)
+        # EEGLAB's epoch() starts an epoch at floor(locking latency) + round(xmin * srate), and pop_epoch writes the
+        # locking event at exactly 1 - xmin * srate within it, so a latency less its latency within the epoch is
+        # the epoch's 0-based first sample plus the fraction of the locking latency: floor it away (the 1e-6
+        # keeps a latency computed a hair under a whole sample on that sample).
+        samples = np.floor(np.asarray(first_samples, dtype="float64") + 1e-6)
         if np.all(samples >= 0):
             return dict(
                 onsets=list(samples / sampling_frequency),
@@ -493,17 +517,17 @@ def _extract_events(
     if not isinstance(event_struct, dict) or "latency" not in event_struct:
         return []
 
-    epoch_indices = _as_float_array(event_struct["epoch"]) if (is_epoched and "epoch" in event_struct) else None
+    if not is_epoched:
+        return _events_from_struct(
+            event_struct,
+            sampling_frequency,
+            lambda index, latency: epoch_onsets[0] + (latency - 1.0) / sampling_frequency,
+        )
+
+    parsed = _read_epoch_events(eeg_struct=eeg_struct, number_of_points=number_of_points)
 
     def latency_to_time(index, latency):
-        if is_epoched:
-            epoch_number = epoch_indices[index] if epoch_indices is not None else np.nan
-            epoch_index = (
-                int(epoch_number) - 1 if np.isfinite(epoch_number) else int((latency - 1.0) // number_of_points)
-            )
-            within_epoch_sample = latency - epoch_index * number_of_points  # 1-based
-            return epoch_onsets[epoch_index] + (within_epoch_sample - 1.0) / sampling_frequency
-        return epoch_onsets[0] + (latency - 1.0) / sampling_frequency
+        return epoch_onsets[int(parsed["epoch"][index]) - 1] + (parsed["within"][index] - 1.0) / sampling_frequency
 
     return _events_from_struct(event_struct, sampling_frequency, latency_to_time)
 
