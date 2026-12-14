@@ -236,14 +236,17 @@ class MEF3RecordingInterface(BaseRecordingExtractorInterface):
     ) -> list:
         """
         Get the names of the channels of a MEF 3 session whose declared metadata encryption cannot be opened with
-        the password given: each has a metadata file flagged encrypted at level 1 or 2 whose validation field is
-        all zero, or that the password does not match, or that is flagged encrypted while no password is given.
+        the password given: a channel is listed when a metadata file the reader opens for it is flagged encrypted
+        at level 1 or 2 whose validation field is all zero, or that the password does not match, or that is
+        flagged encrypted while no password is given.
 
         The interface refuses such a channel unless it is left out (its samples cannot be read without its
         metadata); pass these to ``channels_to_skip`` (and to :meth:`get_channel_sampling_frequencies`) to convert
-        the rest. A skipped channel's records are kept, as any skipped channel's are. Only one metadata file per
-        channel is read, up to its encryption-level bytes; no sample is read and no section is decrypted, so a
-        channel that genuinely opens is never listed, and the password never reaches what is raised or warned.
+        the rest. A skipped channel's records are kept, as any skipped channel's are. Each MEF 3 segment has its
+        own encryption, and the reader opens every data segment's metadata file, so the universal header and
+        encryption-level bytes of each of a channel's data segments' metadata files are read (its one metadata
+        file when it has no data segment); no sample is read and no section is decrypted, so a channel that
+        genuinely opens every segment is never listed, and the password never reaches what is raised or warned.
         This is the encrypted-metadata counterpart of :meth:`get_empty_channel_ids` and
         :meth:`get_unreadable_channel_ids`, which list channels that hold no samples; a channel is listed here
         when it holds samples it declares it cannot hand over.

@@ -452,21 +452,33 @@ class TestIncompleteSegmentsOfAnEncryptedSession:
                 assert secret not in message
 
 
-def misflag_channel(session_path: Path, channel_name: str, *, section_2_level: int = 1, section_3_level: int = 2):
+def misflag_channel(
+    session_path: Path,
+    channel_name: str,
+    *,
+    segment: str | None = None,
+    section_2_level: int = 1,
+    section_3_level: int = 2,
+):
     """
     Flag a channel's metadata encrypted without encrypting it or filling its validation fields.
 
     This reproduces a channel written with its encryption-level bytes set (section 2 at ``section_2_level``,
     section 3 at ``section_3_level``) while its sections stay in the clear and its level 1 and level 2 password
     validation fields stay all zero. No password can validate against a zero field, so the channel declares an
-    encryption nothing can open, though its samples are plaintext.
+    encryption nothing can open, though its samples are plaintext. ``segment`` names one ``.segd`` directory to
+    flag (its stem, e.g. ``EKG-000001``); None flags every segment of the channel.
     """
-    for path in session_path.glob(f"{channel_name}.timd/*.segd/*.tmet"):
+    pattern = f"{channel_name}.timd/{segment or '*'}.segd/*.tmet"
+    touched = 0
+    for path in session_path.glob(pattern):
         raw = bytearray(path.read_bytes())
         assert raw[868:900] == bytes(32), "the fixture's validation fields should start all zero"
         raw[1024] = section_2_level
         raw[1025] = section_3_level
         path.write_bytes(bytes(raw))
+        touched += 1
+    assert touched, f"no .tmet matched {pattern!r}"
 
 
 class TestUndecryptableChannels:
@@ -481,6 +493,23 @@ class TestUndecryptableChannels:
         misflag_channel(gapped_copy, "EKG")
         assert MEF3RecordingInterface.get_undecryptable_channel_ids(gapped_copy) == ["EKG"]
         assert MEF3RecordingInterface.get_undecryptable_channel_ids(gapped_copy, password=LEVEL_2) == ["EKG"]
+
+    def test_a_channel_misflagged_only_in_a_later_segment_is_listed(self, gapped_copy):
+        """Each MEF 3 segment has its own encryption, and the reader opens every data segment, so a channel whose
+        first segment opens but whose later segment cannot be is listed (it would still fail the session)."""
+        from neuroconv.datainterfaces.ecephys.mef._mef3_reader import _channel_decryptable
+
+        segments = sorted(gapped_copy.glob("EKG.timd/*.segd/*.tmet"))
+        assert len(segments) > 1, "the fixture must give EKG more than one segment for this test"
+        misflag_channel(gapped_copy, "EKG", segment=segments[-1].parent.name[: -len(".segd")])
+        # The first segment still opens on its own, so a single-file check would miss the mis-flagged later one.
+        assert _channel_decryptable(segments[0], MEF3Passwords(password=LEVEL_2))
+
+        assert MEF3RecordingInterface.get_undecryptable_channel_ids(gapped_copy, password=LEVEL_2) == ["EKG"]
+        with pytest.raises(ValueError, match="does not open"):
+            read_quietly(gapped_copy, passwords=MEF3Passwords(password=LEVEL_2))
+        session = read_mef3_session(gapped_copy, passwords=MEF3Passwords(password=LEVEL_2), channels_to_skip=["EKG"])
+        assert [channel.name for channel in session.channels] == ["Cz", "Fp1"]
 
     def test_listed_and_skipped_converts_the_plaintext_channels(self, gapped_copy):
         """Skipping the mis-flagged channel reads the plaintext channels exactly as the whole session does."""

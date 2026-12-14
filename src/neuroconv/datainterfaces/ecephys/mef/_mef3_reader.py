@@ -500,14 +500,21 @@ def _no_metadata_file(channel_directory: Path) -> str:
     )
 
 
+def _metadata_section_encryption(raw: bytes) -> tuple[int, int]:
+    """
+    A metadata file's section 2 and section 3 on-disk encryption levels, from its encryption-level bytes
+    (``METADATA_SECTION_2_ENCRYPTION_OFFSET`` and ``_3_``, at 1024 and 1025). A positive level is encrypted on
+    disk; 0 is never encrypted, and a negative level was decrypted before it was written. ``raw`` need only reach
+    the two bytes (:func:`_read_segment_metadata` reads the whole file; :func:`_channel_decryptable` reads just
+    the header and these two bytes).
+    """
+    return tuple(int(level) for level in np.frombuffer(raw, dtype="i1", count=2, offset=1024))
+
+
 def _read_segment_metadata(path: Path, passwords: MEF3Passwords | None = None) -> dict:
     raw = _read_exactly(path, METADATA_FILE_BYTES)
     _check_universal_header(raw, path, "tmet")
-    # METADATA_SECTION_2_ENCRYPTION_OFFSET and _3_: a positive level is encrypted on disk; 0 is never
-    # encrypted, and a negative level was decrypted before it was written.
-    section_2_encryption, section_3_encryption = (
-        int(level) for level in np.frombuffer(raw, dtype="i1", count=2, offset=1024)
-    )
+    section_2_encryption, section_3_encryption = _metadata_section_encryption(raw)
     section_2 = raw[_SECTION_2_START:_SECTION_3_START]
     section_3_times = raw[_SECTION_3_START : _SECTION_3_START + _SECTION_3_TIMES_BYTES]
     if section_2_encryption > 0 or section_3_encryption > 0:
@@ -1508,20 +1515,20 @@ def _channel_decryptable(metadata_path: Path, passwords: MEF3Passwords | None) -
     """
     Whether a channel's metadata file declares no encryption, or an encryption the given passwords can open.
 
-    Only the metadata file's universal header and encryption-level bytes are read; no sample is read and no
+    Only the file's universal header and its two encryption-level bytes are read; no sample is read and no
     section is decrypted. A file that declares no encryption (both encryption-level bytes zero) is openable. A
     file flagged encrypted at level 1 or 2 is openable only when ``passwords`` holds a password that validates
-    against the file's validation fields for every level it declares. A file flagged encrypted whose validation
-    field is all zero, or that none of the given passwords match, is not openable: no password can validate
-    against it. A file flagged at a level other than 1 or 2 is malformed and treated as not openable. An
-    encrypted file with no password given is not openable either.
+    against the file's validation fields for every level it declares; one whose validation field is all zero, or
+    that none of the given passwords match, or that is flagged encrypted while no password is given, is not. A
+    file flagged at a level other than 1 or 2 is left to :func:`_read_segment_metadata` to refuse (it is not an
+    opening question), so it is reported openable here, not listed as undecryptable.
     """
-    raw = _read_exactly(metadata_path, METADATA_FILE_BYTES)
+    raw = _read_exactly(metadata_path, UNIVERSAL_HEADER_BYTES + 2)
     _check_universal_header(raw, metadata_path, "tmet")
-    levels = {int(level) for level in np.frombuffer(raw, dtype="i1", count=2, offset=1024) if level > 0}
-    if not levels:
+    levels = {level for level in _metadata_section_encryption(raw) if level > 0}
+    if not levels or not levels <= {1, 2}:
         return True
-    if not levels <= {1, 2} or passwords is None:
+    if passwords is None:
         return False
     try:
         passwords.keys(raw[:UNIVERSAL_HEADER_BYTES], metadata_path, levels)
@@ -1533,15 +1540,18 @@ def _channel_decryptable(metadata_path: Path, passwords: MEF3Passwords | None) -
 def undecryptable_channel_names(folder_path, passwords: MEF3Passwords | None = None) -> list[str]:
     """
     The names of a session's time series channels whose declared metadata encryption cannot be opened with the
-    given passwords, in name order: each has a metadata file flagged encrypted at level 1 or 2 whose validation
-    field is all zero, or that none of the given passwords match, or that is flagged encrypted while no password
-    is given at all.
+    given passwords, in name order: a channel is listed when a metadata file the reader would open for it is
+    flagged encrypted at level 1 or 2 whose validation field is all zero, or that none of the given passwords
+    match, or that is flagged encrypted while no password is given at all.
 
-    Such a channel cannot be read: :func:`read_mef3_session` raises on it (an error naming the file and the
-    level, never the password) unless it is in ``channels_to_skip``; this lists them, to leave the rest readable.
-    A skipped channel's records are kept, as any skipped channel's are. Only one metadata file per channel is
-    read, up to its universal header and encryption-level bytes; no sample is read and no section is decrypted,
-    so a channel that genuinely opens is never listed. A channel with no metadata file at all (see
+    Each MEF 3 segment carries its own universal header and validation fields, and :func:`read_mef3_session`
+    opens the metadata file of every data segment of a channel (:func:`_read_channel`), so a channel is
+    unopenable when *any* of them is: the universal header and encryption-level bytes of each of a channel's data
+    segments' metadata files are read (its one metadata file when it has no data segment), no sample read and no
+    section decrypted, so a channel that genuinely opens every segment is never listed. Such a channel cannot be
+    read: :func:`read_mef3_session` raises on it (an error naming the file and the level, never the password)
+    unless it is in ``channels_to_skip``; this lists them, to leave the rest readable. A skipped channel's
+    records are kept, as any skipped channel's are. A channel with no metadata file at all (see
     :func:`unreadable_channel_names`) has nothing to check and is not listed here. A path that is not a session
     is refused, as by :func:`read_mef3_session`.
 
@@ -1556,7 +1566,10 @@ def undecryptable_channel_names(folder_path, passwords: MEF3Passwords | None = N
         if metadata_directory is None:
             # No metadata file to read its encryption from: an unreadable channel, not an encryption case.
             continue
-        if not _channel_decryptable(segments.only(metadata_directory, ".tmet"), passwords):
+        # The reader opens every data segment's metadata file; a channel with no data segment is read, if it is
+        # skipped, from its one metadata segment (_skipped_channel).
+        to_check = segments.data or [metadata_directory]
+        if any(not _channel_decryptable(segments.only(directory_, ".tmet"), passwords) for directory_ in to_check):
             undecryptable.append(directory.name[: -len(".timd")])
     return undecryptable
 
