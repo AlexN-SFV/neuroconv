@@ -60,6 +60,21 @@ def _level_1_key_if_level_2(key: bytes, universal_header: bytes) -> bytes | None
     return level_1_key if _sha256_16(level_1_key) == universal_header[_LEVEL_1_VALIDATION_FIELD] else None
 
 
+def level_1_validation_is_unset(universal_header: bytes) -> bool:
+    """
+    Whether a universal header's level 1 password validation field is all zero, in which case no password can
+    open the file at either level.
+
+    Both opening paths above validate against this field: a level 1 password is kept only when ``_sha256_16`` of
+    it equals the field (:func:`_level_1_key_if_level_1`), and a level 2 password only when ``_sha256_16`` of the
+    level 1 key it unlocks does (:func:`_level_1_key_if_level_2`). A SHA-256 digest is never all zero, so a
+    zero field matches nothing; meflib leaves it zero when a section is flagged encrypted but no password was
+    set, so a file flagged encrypted over a zero field declares an encryption nothing can open. A non-zero field
+    means a password was set, which this does not try to match.
+    """
+    return not any(universal_header[_LEVEL_1_VALIDATION_FIELD])
+
+
 def aes_ecb_decrypt(key: bytes, data: bytes) -> bytes:
     """meflib's ``AES_decrypt``, one 16-byte block at a time, over a whole number of blocks."""
     if len(data) % AES_BLOCK_BYTES:

@@ -228,49 +228,40 @@ class MEF3RecordingInterface(BaseRecordingExtractorInterface):
         return unreadable_channel_names(folder_path)
 
     @staticmethod
-    def get_undecryptable_channel_ids(
-        folder_path: DirectoryPath,
-        password: str | None = None,
-        level_1_password: str | None = None,
-        level_2_password: str | None = None,
-    ) -> list:
+    def get_undecryptable_channel_ids(folder_path: DirectoryPath) -> list:
         """
-        Get the names of the channels of a MEF 3 session whose declared metadata encryption cannot be opened with
-        the password given: a channel is listed when a metadata file the reader opens for it is flagged encrypted
-        at level 1 or 2 whose validation field is all zero, or that the password does not match, or that is
-        flagged encrypted while no password is given.
+        Get the names of the channels of a MEF 3 session whose declared metadata encryption no password can open:
+        a channel is listed when a metadata file the reader opens for it is flagged encrypted at level 1 or 2 over
+        a level 1 password validation field that is all zero. No password validates against a zero field at either
+        level, so such a channel cannot be opened by anyone; meflib leaves the field zero when a section is flagged
+        encrypted but no password was set.
 
-        The interface refuses such a channel unless it is left out (its samples cannot be read without its
-        metadata); pass these to ``channels_to_skip`` (and to :meth:`get_channel_sampling_frequencies`) to convert
-        the rest. A skipped channel's records are kept, as any skipped channel's are. Each MEF 3 segment has its
-        own encryption, and the reader opens every data segment's metadata file, so the universal header and
-        encryption-level bytes of each of a channel's data segments' metadata files are read (its one metadata
-        file when it has no data segment); no sample is read and no section is decrypted, so a channel that
-        genuinely opens every segment is never listed, and the password never reaches what is raised or warned.
-        This is the encrypted-metadata counterpart of :meth:`get_empty_channel_ids` and
-        :meth:`get_unreadable_channel_ids`, which list channels that hold no samples; a channel is listed here
-        when it holds samples it declares it cannot hand over.
+        A channel that is genuinely encrypted with a password we lack (a non-zero validation field) is told apart
+        and is *not* listed: the interface still refuses it unless the right password is given, so a wrong or
+        missing password is never mistaken for a channel to leave out. The interface refuses a listed channel
+        unless it is left out (its samples cannot be read without its metadata); pass these to ``channels_to_skip``
+        (and to :meth:`get_channel_sampling_frequencies`) to convert the rest. A skipped channel's records are
+        kept, as any skipped channel's are. Each MEF 3 segment has its own encryption, and the reader opens every
+        data segment's metadata file, so the universal header and encryption-level bytes of each of a channel's
+        data segments' metadata files are read (its one metadata file when it has no data segment); no password is
+        taken, no sample is read and no section is decrypted. This is the encrypted-metadata counterpart of
+        :meth:`get_empty_channel_ids` and :meth:`get_unreadable_channel_ids`, which list channels that hold no
+        samples; a channel is listed here when it holds samples it declares it cannot hand over.
 
         Parameters
         ----------
         folder_path : DirectoryPath
             Path to the session's ``.mefd`` directory.
-        password, level_1_password, level_2_password : str, optional
-            As for the interface, when the session's metadata is encrypted. A channel is listed when none of the
-            passwords given opens it; with no password given, every encrypted channel is listed.
 
         Returns
         -------
         list
-            The names of the channels whose declared encryption cannot be opened, in name order; empty when every
-            channel either is unencrypted or opens with the password given.
+            The names of the channels whose declared encryption no password can open, in name order; empty when
+            every channel either is unencrypted or declares an encryption some password could open.
         """
-        from ._mef3_crypto import MEF3Passwords
         from ._mef3_reader import undecryptable_channel_names
 
-        return undecryptable_channel_names(
-            folder_path, MEF3Passwords.from_arguments(password, level_1_password, level_2_password)
-        )
+        return undecryptable_channel_names(folder_path)
 
     @staticmethod
     def get_incomplete_segments(folder_path: DirectoryPath) -> dict:
