@@ -18,7 +18,7 @@ import pytest
 
 pytest.importorskip("cryptography")
 
-from test_mef3_interface import read_quietly, remove_segment_file  # noqa: E402
+from test_mef3_interface import read_all_blocks, read_quietly, remove_segment_file  # noqa: E402
 
 from neuroconv.datainterfaces import MEF3RecordingInterface  # noqa: E402
 from neuroconv.datainterfaces.ecephys.mef._mef3_crypto import (  # noqa: E402
@@ -450,3 +450,117 @@ class TestIncompleteSegmentsOfAnEncryptedSession:
         for message in messages:
             for secret in (LEVEL_1, LEVEL_2):
                 assert secret not in message
+
+
+def misflag_channel(session_path: Path, channel_name: str, *, section_2_level: int = 1, section_3_level: int = 2):
+    """
+    Flag a channel's metadata encrypted without encrypting it or filling its validation fields.
+
+    This reproduces a channel written with its encryption-level bytes set (section 2 at ``section_2_level``,
+    section 3 at ``section_3_level``) while its sections stay in the clear and its level 1 and level 2 password
+    validation fields stay all zero. No password can validate against a zero field, so the channel declares an
+    encryption nothing can open, though its samples are plaintext.
+    """
+    for path in session_path.glob(f"{channel_name}.timd/*.segd/*.tmet"):
+        raw = bytearray(path.read_bytes())
+        assert raw[868:900] == bytes(32), "the fixture's validation fields should start all zero"
+        raw[1024] = section_2_level
+        raw[1025] = section_3_level
+        path.write_bytes(bytes(raw))
+
+
+class TestUndecryptableChannels:
+    """
+    A channel flagged encrypted whose validation field is all zero (or that no password matches) cannot be
+    opened; get_undecryptable_channel_ids lists it, and skipping it converts the rest, its records kept, with the
+    password never in what is raised or warned. A session whose channels are all unopenable still fails.
+    """
+
+    def test_a_misflagged_channel_is_listed_with_or_without_a_password(self, gapped_copy):
+        """Only the mis-flagged channel is listed; the plaintext channels are not, and no password is needed."""
+        misflag_channel(gapped_copy, "EKG")
+        assert MEF3RecordingInterface.get_undecryptable_channel_ids(gapped_copy) == ["EKG"]
+        assert MEF3RecordingInterface.get_undecryptable_channel_ids(gapped_copy, password=LEVEL_2) == ["EKG"]
+
+    def test_listed_and_skipped_converts_the_plaintext_channels(self, gapped_copy):
+        """Skipping the mis-flagged channel reads the plaintext channels exactly as the whole session does."""
+        whole = read_quietly(GAPPED)
+        misflag_channel(gapped_copy, "EKG")
+
+        # Reading the session without leaving EKG out raises, the password never in the message.
+        passwords = MEF3Passwords(password=LEVEL_2)
+        with pytest.raises(ValueError, match="does not open") as error:
+            read_quietly(gapped_copy, passwords=passwords)
+        assert LEVEL_2 not in str(error.value)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            session = read_mef3_session(gapped_copy, passwords=passwords, channels_to_skip=["EKG"])
+        assert [channel.name for channel in session.channels] == ["Cz", "Fp1"]
+        # The session's start and records are unchanged, and each kept channel reads as it does whole.
+        assert session.start_time == whole.start_time
+        assert session.records == whole.records
+        for channel in session.channels:
+            whole_channel = next(other for other in whole.channels if other.name == channel.name)
+            assert channel.units_conversion_factor == whole_channel.units_conversion_factor
+            np.testing.assert_array_equal(read_all_blocks(channel), read_all_blocks(whole_channel))
+
+        # The skipped channel is warned about loudly, its reason given, the password never in the warning.
+        messages = [str(warning.message) for warning in caught]
+        assert any("EKG" in message and "cannot be read" in message for message in messages)
+        for message in messages:
+            assert LEVEL_2 not in message
+
+    def test_an_interface_over_the_rest_converts(self, gapped_copy, tmp_path):
+        """The converter's path: list the mis-flagged channel, skip it, and convert the plaintext channels."""
+        from pynwb import NWBHDF5IO
+
+        misflag_channel(gapped_copy, "EKG")
+        skip = MEF3RecordingInterface.get_undecryptable_channel_ids(gapped_copy, password=LEVEL_2)
+        assert skip == ["EKG"]
+        interface = MEF3RecordingInterface(folder_path=gapped_copy, channels_to_skip=skip, password=LEVEL_2)
+        assert list(interface.channel_ids) == ["Cz", "Fp1"]
+        nwbfile_path = tmp_path / "without_ekg.nwb"
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            interface.run_conversion(nwbfile_path=nwbfile_path, overwrite=True)
+        with NWBHDF5IO(nwbfile_path, "r") as io:
+            assert list(io.read().electrodes["channel_name"][:]) == ["Cz", "Fp1"]
+
+    def test_every_channel_misflagged_still_fails(self, gapped_copy):
+        """A session whose channels are all unopenable is refused, not converted to an empty shell."""
+        for channel in ("Cz", "Fp1", "EKG"):
+            misflag_channel(gapped_copy, channel)
+        assert MEF3RecordingInterface.get_undecryptable_channel_ids(gapped_copy, password=LEVEL_2) == [
+            "Cz",
+            "EKG",
+            "Fp1",
+        ]
+        with pytest.raises(ValueError, match="channels_to_skip leaves no channels in the session"):
+            read_mef3_session(
+                gapped_copy, passwords=MEF3Passwords(password=LEVEL_2), channels_to_skip=["Cz", "EKG", "Fp1"]
+            )
+
+    def test_a_properly_encrypted_channel_that_opens_is_not_listed(self, gapped_copy):
+        """Never drop a channel that opens: a validly encrypted session lists nothing with the right password."""
+        encrypt_session(gapped_copy, level_1_password=LEVEL_1, level_2_password=LEVEL_2)
+        assert MEF3RecordingInterface.get_undecryptable_channel_ids(gapped_copy, password=LEVEL_2) == []
+        assert MEF3RecordingInterface.get_undecryptable_channel_ids(gapped_copy, level_2_password=LEVEL_2) == []
+        # The wrong password, or none, cannot open the real encryption, so every channel is listed.
+        assert MEF3RecordingInterface.get_undecryptable_channel_ids(gapped_copy, password="wrong-password") == [
+            "Cz",
+            "EKG",
+            "Fp1",
+        ]
+        assert MEF3RecordingInterface.get_undecryptable_channel_ids(gapped_copy) == ["Cz", "EKG", "Fp1"]
+
+    def test_an_unencrypted_session_lists_nothing(self):
+        assert MEF3RecordingInterface.get_undecryptable_channel_ids(GAPPED) == []
+        assert MEF3RecordingInterface.get_undecryptable_channel_ids(GAPPED, password=LEVEL_2) == []
+
+    def test_a_channel_with_no_metadata_file_is_not_listed(self, gapped_copy):
+        """A channel with no metadata file has no encryption to check; get_unreadable_channel_ids covers it."""
+        for path in (gapped_copy / "EKG.timd").rglob("*.tmet"):
+            path.unlink()
+        assert MEF3RecordingInterface.get_undecryptable_channel_ids(gapped_copy, password=LEVEL_2) == []
+        assert MEF3RecordingInterface.get_unreadable_channel_ids(gapped_copy) == ["EKG"]
