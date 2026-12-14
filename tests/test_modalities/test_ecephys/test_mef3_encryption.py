@@ -592,6 +592,21 @@ class TestUndecryptableChannels:
             path.write_bytes(bytes(raw))
         assert MEF3RecordingInterface.get_undecryptable_channel_ids(gapped_copy) == ["EKG"]
 
+    def test_a_channel_with_only_its_level_2_field_zeroed_is_listed(self, gapped_copy):
+        """A section declared at level 2 whose level 2 field is zero while its level 1 field is set is also
+        unopenable by any password (opening it would need a SHA-256 preimage of the level 1 key), so it is listed
+        even though the level 1 field is intact. meflib writes this when a level 1 password is set but no level 2
+        one. The reader still raises on it unless skipped, so no data is dropped silently."""
+        encrypt_session(gapped_copy, level_1_password=LEVEL_1, level_2_password=LEVEL_2)
+        # Zero only EKG's level 2 validation field (884:900); its level 1 field (868:884) stays set.
+        for path in gapped_copy.glob("EKG.timd/*.segd/*.tmet"):
+            raw = bytearray(path.read_bytes())
+            raw[884:900] = bytes(16)
+            path.write_bytes(bytes(raw))
+        assert MEF3RecordingInterface.get_undecryptable_channel_ids(gapped_copy) == ["EKG"]
+        with pytest.raises(ValueError):
+            read_quietly(gapped_copy, passwords=MEF3Passwords(level_1_password=LEVEL_1, level_2_password=LEVEL_2))
+
     def test_an_unencrypted_session_lists_nothing(self):
         assert MEF3RecordingInterface.get_undecryptable_channel_ids(GAPPED) == []
 

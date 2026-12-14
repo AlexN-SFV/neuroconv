@@ -63,16 +63,35 @@ def _level_1_key_if_level_2(key: bytes, universal_header: bytes) -> bytes | None
 def level_1_validation_is_unset(universal_header: bytes) -> bool:
     """
     Whether a universal header's level 1 password validation field is all zero, in which case no password can
-    open the file at either level.
+    open the file at *either* level.
 
     Both opening paths above validate against this field: a level 1 password is kept only when ``_sha256_16`` of
     it equals the field (:func:`_level_1_key_if_level_1`), and a level 2 password only when ``_sha256_16`` of the
     level 1 key it unlocks does (:func:`_level_1_key_if_level_2`). A SHA-256 digest is never all zero, so a
-    zero field matches nothing; meflib leaves it zero when a section is flagged encrypted but no password was
-    set, so a file flagged encrypted over a zero field declares an encryption nothing can open. A non-zero field
-    means a password was set, which this does not try to match.
+    zero field matches nothing. meflib leaves the field zero when a section is flagged encrypted but no password
+    was set: ``initialize_metadata`` flags section 2 and 3 encrypted (``+1``/``+2``) by default, ``encrypt_metadata``
+    only encrypts a section whose level is *negative*, and ``process_password_data`` writes the validation fields
+    only when a password is given, so a writer that fills the sections and writes with no password leaves the
+    positive flags over clear sections and zero validation fields. A non-zero field means a password was set,
+    which this does not try to match.
     """
     return not any(universal_header[_LEVEL_1_VALIDATION_FIELD])
+
+
+def level_2_validation_is_unset(universal_header: bytes) -> bool:
+    """
+    Whether a universal header's level 2 password validation field is all zero while its level 1 field is set, in
+    which case a section declared at level 2 cannot be opened by any password.
+
+    A level 2 password is kept only when ``_sha256_16`` of the level 1 key it unlocks equals the level 1 field
+    (:func:`_level_1_key_if_level_2`); with a zero level 2 field that key is ``_sha256_16(password)`` itself, so
+    opening would need a password whose double ``_sha256_16`` equals the (set) level 1 field -- a preimage of the
+    level 1 key under SHA-256, which nobody has. meflib leaves the level 2 field zero when a level 1 password is
+    set but no level 2 one (it is written only inside ``process_password_data``'s level 2 branch), while
+    ``initialize_metadata`` still flags section 3 at level 2 by default. Check this only for a file whose level 1
+    field is set; a zero level 1 field is already unopenable by :func:`level_1_validation_is_unset`.
+    """
+    return not any(universal_header[_LEVEL_2_VALIDATION_FIELD])
 
 
 def aes_ecb_decrypt(key: bytes, data: bytes) -> bytes:

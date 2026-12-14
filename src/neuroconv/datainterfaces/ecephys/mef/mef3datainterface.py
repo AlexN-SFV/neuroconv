@@ -231,12 +231,13 @@ class MEF3RecordingInterface(BaseRecordingExtractorInterface):
     def get_undecryptable_channel_ids(folder_path: DirectoryPath) -> list:
         """
         Get the names of the channels of a MEF 3 session whose declared metadata encryption no password can open:
-        a channel is listed when a metadata file the reader opens for it is flagged encrypted at level 1 or 2 over
-        a level 1 password validation field that is all zero. No password validates against a zero field at either
-        level, so such a channel cannot be opened by anyone; meflib leaves the field zero when a section is flagged
-        encrypted but no password was set.
+        a channel is listed when a metadata file the reader opens for it is flagged encrypted at level 1 or 2
+        while a password validation field it needs is all zero -- the level 1 field (unopenable at either level),
+        or the level 2 field of a section declared at level 2. No password validates against a zero field, so such
+        a channel cannot be opened by anyone; meflib leaves a field zero when a section is flagged encrypted but
+        no password was set for that level.
 
-        A channel that is genuinely encrypted with a password we lack (a non-zero validation field) is told apart
+        A channel that is genuinely encrypted with a password we lack (its validation fields set) is told apart
         and is *not* listed: the interface still refuses it unless the right password is given, so a wrong or
         missing password is never mistaken for a channel to leave out. The interface refuses a listed channel
         unless it is left out (its samples cannot be read without its metadata); pass these to ``channels_to_skip``

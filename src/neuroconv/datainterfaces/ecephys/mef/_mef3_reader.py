@@ -45,7 +45,13 @@ from pathlib import Path
 
 import numpy as np
 
-from ._mef3_crypto import AES_BLOCK_BYTES, MEF3Passwords, aes_ecb_decrypt, level_1_validation_is_unset
+from ._mef3_crypto import (
+    AES_BLOCK_BYTES,
+    MEF3Passwords,
+    aes_ecb_decrypt,
+    level_1_validation_is_unset,
+    level_2_validation_is_unset,
+)
 from ._red import MEF3_RED_LAYOUT, decode_red_blocks
 from .._channel_ids import _stacklevel_outside_neuroconv
 
@@ -505,8 +511,8 @@ def _metadata_section_encryption(raw: bytes) -> tuple[int, int]:
     A metadata file's section 2 and section 3 on-disk encryption levels, from its encryption-level bytes
     (``METADATA_SECTION_2_ENCRYPTION_OFFSET`` and ``_3_``, at 1024 and 1025). A positive level is encrypted on
     disk; 0 is never encrypted, and a negative level was decrypted before it was written. ``raw`` need only reach
-    the two bytes (:func:`_read_segment_metadata` reads the whole file; :func:`_channel_decryptable` reads just
-    the header and these two bytes).
+    the two bytes (:func:`_read_segment_metadata` reads the whole file; :func:`_segment_encryption_unopenable`
+    reads just the header and these two bytes).
     """
     return tuple(int(level) for level in np.frombuffer(raw, dtype="i1", count=2, offset=1024))
 
@@ -1515,32 +1521,40 @@ def _segment_encryption_unopenable(metadata_path: Path) -> bool:
     """
     Whether a metadata file declares an encryption that no password can open.
 
-    This is so when the file is flagged encrypted at level 1 or 2 while its level 1 password validation field is
-    all zero: no password validates against a zero field at either level (:func:`level_1_validation_is_unset`),
-    so the declared encryption cannot be opened by anyone. meflib leaves the field zero when a section is flagged
-    encrypted but no password was set. Only the file's universal header and its two encryption-level bytes are
-    read; no password is needed, no sample is read, and no section is decrypted. A file that declares no
-    encryption, one flagged at a level other than 1 or 2 (left to :func:`_read_segment_metadata` to refuse), and
-    one flagged encrypted over a non-zero validation field (a password was set, which the right password opens)
-    are all reported openable here, not undecryptable.
+    This is so when the file is flagged encrypted at level 1 or 2 while a validation field it needs is all zero,
+    which no password can match (a SHA-256 digest is never all zero); meflib leaves a field zero when a section
+    is flagged encrypted but no password was set for that level. Both opening paths validate against the level 1
+    field, so a zero level 1 field is unopenable at either level (:func:`level_1_validation_is_unset`). A section
+    declared at level 2 also needs the level 2 field: with it zero, opening would need a SHA-256 preimage of the
+    level 1 key, which nobody has (:func:`level_2_validation_is_unset`), so that too is unopenable.
+
+    Only the file's universal header and its two encryption-level bytes are read; no password is needed, no
+    sample is read, and no section is decrypted. A file that declares no encryption, one flagged at a level other
+    than 1 or 2 (left to :func:`_read_segment_metadata` to refuse), and one each of whose declared levels has a
+    non-zero validation field (a password was set, which the right password opens) are all reported openable
+    here, not undecryptable.
     """
     raw = _read_exactly(metadata_path, UNIVERSAL_HEADER_BYTES + 2)
     _check_universal_header(raw, metadata_path, "tmet")
     levels = {level for level in _metadata_section_encryption(raw) if level > 0}
     if not levels or not levels <= {1, 2}:
         return False
-    return level_1_validation_is_unset(raw[:UNIVERSAL_HEADER_BYTES])
+    header = raw[:UNIVERSAL_HEADER_BYTES]
+    if level_1_validation_is_unset(header):
+        return True
+    return 2 in levels and level_2_validation_is_unset(header)
 
 
 def undecryptable_channel_names(folder_path) -> list[str]:
     """
     The names of a session's time series channels whose declared metadata encryption no password can open, in
     name order: a channel is listed when a metadata file the reader would open for it is flagged encrypted at
-    level 1 or 2 over a level 1 password validation field that is all zero (:func:`_segment_encryption_unopenable`).
+    level 1 or 2 while a password validation field it needs is all zero -- the level 1 field (unopenable at
+    either level), or the level 2 field of a section declared at level 2 (:func:`_segment_encryption_unopenable`).
 
-    No password validates against a zero field at either level, so such a channel cannot be opened by anyone;
-    meflib leaves the field zero when a section is flagged encrypted but no password was set. This is told apart
-    from a channel that is genuinely encrypted with a password we lack (a non-zero field): that one is *not*
+    No password validates against a zero field, so such a channel cannot be opened by anyone; meflib leaves a
+    field zero when a section is flagged encrypted but no password was set for that level. This is told apart
+    from a channel that is genuinely encrypted with a password we lack (its fields set): that one is *not*
     listed, so the reader still raises on it unless a matching password is given, and a wrong or missing password
     is never mistaken for a channel to leave out. Each MEF 3 segment carries its own universal header and
     validation fields, and :func:`read_mef3_session` opens the metadata file of every data segment of a channel
