@@ -95,7 +95,11 @@ jobs:
           else
             source env_ecephys/bin/activate
           fi
-          uv pip install ".[ecephys_minimal,mef]"  # mef adds cryptography, which the encrypted MEF 3 tests need
+          # mef adds cryptography, which the encrypted MEF 3 tests need; eeglab adds pymatreader and edf/bdf add
+          # pyedflib, which the EEGLAB, EDF and BDF interfaces import at call time, so their tests fail rather
+          # than skip when the package is absent. bdf is listed too so the line stays one-to-one with the
+          # interfaces, even though edf already supplies the same pyedflib.
+          uv pip install ".[ecephys_minimal,mef,eeglab,edf,bdf]"
           uv pip install --group test --group sorting_analyzer # we test the sorting analyzer here so we need its dependencies
           python -m pytest tests/test_modalities/test_ecephys -vv
           deactivate
